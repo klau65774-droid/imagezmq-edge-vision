@@ -1,0 +1,92 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "imagezmq"
+version = "1.2.0"
+description = "Transporting OpenCV images via ZMQ with opt-in edge reliability"
+readme = "PyPI_README.rst"
+requires-python = ">=3.10,<3.15"
+license = { text = "MIT" }
+authors = [{ name = "Jeff Bass", email = "jeff@yin-yang-ranch.com" }]
+keywords = ["opencv-python", "pyzmq", "raspberrypi", "edge-vision"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Scientific/Engineering :: Image Processing",
+]
+dependencies = ["numpy>=1.24", "pyzmq>=25"]
+
+[project.optional-dependencies]
+vision = ["opencv-python-headless>=4.8"]
+inference = ["onnxruntime>=1.16"]
+dev = [
+  "mypy>=1.10",
+  "pytest>=8",
+  "pytest-timeout>=2.3",
+  "ruff>=0.6",
+]
+
+[project.urls]
+Upstream = "https://github.com/jeffbass/imagezmq"
+
+[tool.setuptools.packages.find]
+include = ["imagezmq*"]
+exclude = ["tests*", "scripts*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/auto"]
+norecursedirs = ["tests/unit_tests", "tests/old_tests"]
+timeout = 20
+timeout_method = "thread"
+markers = ["timeout(seconds): fail a test that exceeds its wall-clock budget"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+extend-exclude = [
+  "imagezmq/baseline.py",
+  "imagezmq/imagezmq.py",
+  "tests/unit_tests",
+  "tests/old_tests",
+  "tests/test_pub_send_num_images.py",
+  "tests/test_receive_images.py",
+  "tests/test_receive_jpgs.py",
+  "tests/test_send_num_images.py",
+  "tests/test_send_picam2_images.py",
+  "tests/test_send_picam2_jpgs.py",
+  "tests/test_send_webcam_images.py",
+  "tests/test_send_webcam_jpgs.py",
+  "tests/test_sub_receive_num_images.py",
+  "tests/timing_receive_images.py",
+  "tests/timing_send_images.py",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ANN"]
+
+[tool.ruff.lint.per-file-ignores]
+"imagezmq/__init__.py" = ["F401", "F403", "I001"]
+"tests/auto/*.py" = ["ANN"]
+"scripts/run_benchmarks.py" = ["ANN101", "E402"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_unused_ignores = true
+show_error_codes = true
+packages = ["imagezmq"]
+
+[[tool.mypy.overrides]]
+module = ["imagezmq.imagezmq", "imagezmq.baseline"]
+ignore_errors = true
