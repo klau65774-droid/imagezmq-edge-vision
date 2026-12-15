@@ -271,3 +271,96 @@ def test_data_msg_equal_to_control_marker_is_not_misclassified(
         assert item is not None
         assert item[0] == "IZQ2CTL"
         assert hub.protocol_errors == 0
+
+
+@pytest.mark.timeout(6)
+def test_camera_id_prefix_is_not_parsed_as_a_frame(ephemeral_endpoint: str) -> None:
+    with (
+        ReliableImageHub(ephemeral_endpoint, auto_reply=True, poll_quantum_ms=5) as hub,
+        ReliableImageSender(
+            ephemeral_endpoint,
+            camera_id="IZQ2-cam",
+            heartbeat_interval_ms=20,
+            poll_quantum_ms=5,
+        ) as sender,
+    ):
+        deadline = time.monotonic() + 1.5
+        while sender.pong_count < 1 and time.monotonic() < deadline:
+            hub.recv_image(timeout_ms=20)
+            sender.poll(20)
+        assert sender.pong_count >= 1
+        assert hub.protocol_errors == 0
+        sender.send_image("prefixed", _image())
+        item = hub.recv_image(timeout_ms=2_000)
+        assert item is not None and item[0] == "prefixed"
+        assert hub.last_camera_id == "IZQ2-cam"
+
+
+@pytest.mark.timeout(6)
+def test_oversized_reply_does_not_consume_the_ack(ephemeral_endpoint: str) -> None:
+    with (
+        ReliableImageHub(ephemeral_endpoint, auto_reply=False, poll_quantum_ms=5) as hub,
+        ReliableImageSender(
+            ephemeral_endpoint, max_inflight=1, ack_timeout_ms=500, poll_quantum_ms=5
+        ) as sender,
+    ):
+        queued = sender.send_image("needs-ack", _image())
+        assert queued.queued
+        assert sender.credits == 0
+        item = hub.recv_image(timeout_ms=2_000)
+        assert item is not None
+        assert hub.send_reply(b"x" * 4_000) is False
+        assert hub.send_reply(b"OK") is True
+        sender.poll(300)
+        assert sender.credits == 1
+
+
+def test_session_change_restores_credits_and_unknown_acks_are_bounded(
+    ephemeral_endpoint: str,
+) -> None:
+    with ReliableImageSender(ephemeral_endpoint, max_inflight=4) as sender:
+        session = "a" * 32
+        sender._hub_session = session
+        sender._pending = {index: 1 for index in range(1, 5)}
+        sender._credits = 0
+        sender._handle_control(
+            {"v": 2, "type": "CREDIT", "session": session, "grant": 4}
+        )
+        assert sender.credits == 0
+        for seq_id in range(10_000):
+            sender._handle_control(
+                {
+                    "v": 2,
+                    "type": "FRAME_ACK",
+                    "session": session,
+                    "seq": 1000 + seq_id,
+                    "reply_b64": "",
+                }
+            )
+        assert sender._acked == set()
+        sender._handle_control(
+            {"v": 2, "type": "PONG", "session": "b" * 32, "echo_ns": 0}
+        )
+        assert sender._hub_session == "b" * 32
+        assert sender._pending == {}
+        assert sender.credits == 4
+
+
+def test_bind_and_curve_failures_release_zmq_contexts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[zmq.Context] = []
+    real_context = zmq.Context
+
+    class TrackingContext(real_context):  # type: ignore[misc, valid-type]
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    monkeypatch.setattr("imagezmq.reliable.zmq.Context", TrackingContext)
+    with pytest.raises(zmq.ZMQError):
+        ReliableImageHub("tcp://")
+    with pytest.raises(ValueError, match="Curve"):
+        ReliableImageSender("tcp://127.0.0.1:5555", curve_secretkey=b"x")
+    assert created
+    assert all(context.closed for context in created)

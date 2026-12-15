@@ -6,11 +6,11 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import TypeAlias, cast
 
-import cv2
 import numpy as np
 import numpy.typing as npt
 
 from imagezmq._clock import monotonic_ns
+from imagezmq._opencv import load_cv2
 
 ImageArray: TypeAlias = npt.NDArray[np.generic]
 
@@ -77,6 +77,13 @@ class EncodedFrame:
     metadata: FrameMetadata
 
 
+def _require_u64(name: str, value: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ProtocolError(f"{name} must fit an unsigned 64-bit integer")
+    if not 0 <= value <= 0xFFFFFFFFFFFFFFFF:
+        raise ProtocolError(f"{name} must fit an unsigned 64-bit integer")
+
+
 def _codec(value: Codec | str) -> Codec:
     if isinstance(value, Codec):
         return value
@@ -95,6 +102,8 @@ def _shape_and_dimensions(image: ImageArray) -> tuple[tuple[int, ...], int, int,
     height = shape[0]
     width = shape[1] if image.ndim >= 2 else 1
     channels = shape[2] if image.ndim == 3 else 1
+    if max(height, width, channels) > MAX_DIMENSION:
+        raise ProtocolError(f"image dimensions must be <= {MAX_DIMENSION}")
     return shape, height, width, channels
 
 
@@ -114,31 +123,35 @@ def _pack(
 ) -> EncodedFrame:
     if max_frame_bytes <= 0 or len(payload) > max_frame_bytes:
         raise ProtocolError(f"payload exceeds {max_frame_bytes}-byte budget")
-    if not 0 <= seq_id <= 0xFFFFFFFFFFFFFFFF:
-        raise ProtocolError("seq_id must fit an unsigned 64-bit integer")
+    _require_u64("seq_id", seq_id)
+    _require_u64("t_capture_ns", t_capture_ns)
+    _require_u64("t_encode_ns", t_encode_ns)
     try:
         dtype_code = _CODE_BY_DTYPE[dtype]
     except KeyError as exc:
         raise ProtocolError(f"unsupported dtype: {dtype}") from exc
     crc32 = zlib.crc32(payload) & 0xFFFFFFFF
-    header = _HEADER.pack(
-        MAGIC,
-        VERSION,
-        FLAG_CRC32,
-        int(codec),
-        dtype_code,
-        len(shape),
-        0,
-        height,
-        width,
-        channels,
-        seq_id,
-        t_capture_ns,
-        t_encode_ns,
-        0,
-        len(payload),
-        crc32,
-    )
+    try:
+        header = _HEADER.pack(
+            MAGIC,
+            VERSION,
+            FLAG_CRC32,
+            int(codec),
+            dtype_code,
+            len(shape),
+            0,
+            height,
+            width,
+            channels,
+            seq_id,
+            t_capture_ns,
+            t_encode_ns,
+            0,
+            len(payload),
+            crc32,
+        )
+    except struct.error as exc:
+        raise ProtocolError("IZQ2 field does not fit the fixed header") from exc
     metadata = FrameMetadata(
         flags=FLAG_CRC32,
         codec=codec,
@@ -180,6 +193,17 @@ def encode_frame(
     else:
         if dtype != np.dtype(np.uint8) or image.ndim != 3:
             raise ProtocolError("JPEG/PNG encoding requires a 3-D uint8 image")
+        if selected == Codec.JPEG and channels != 3:
+            raise ProtocolError("JPEG encoding requires exactly 3 channels")
+        if selected == Codec.PNG and channels not in (3, 4):
+            raise ProtocolError("PNG encoding requires 3 or 4 channels")
+        if selected == Codec.JPEG and (
+            isinstance(jpeg_quality, bool)
+            or not isinstance(jpeg_quality, int)
+            or not 0 <= jpeg_quality <= 100
+        ):
+            raise ProtocolError("jpeg_quality must be an integer in [0, 100]")
+        cv2 = load_cv2()
         extension = ".jpg" if selected == Codec.JPEG else ".png"
         parameters = [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality] if selected == Codec.JPEG else []
         try:
@@ -188,7 +212,9 @@ def encode_frame(
                 cast("npt.NDArray[np.uint8]", contiguous),
                 parameters,
             )
-        except cv2.error as exc:
+        except Exception as exc:
+            if type(exc).__module__.split(".", 1)[0] != "cv2":
+                raise
             raise ProtocolError(f"OpenCV {selected.name} encoding failed") from exc
         if not ok:
             raise ProtocolError(f"OpenCV {selected.name} encoding failed")
@@ -359,6 +385,87 @@ def decode_frame(
     return metadata, image
 
 
+_JPEG_SOF = {
+    0xC0, 0xC1, 0xC2, 0xC3,
+    0xC5, 0xC6, 0xC7,
+    0xC9, 0xCA, 0xCB,
+    0xCD, 0xCE, 0xCF,
+}
+_PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+
+
+def _jpeg_dimensions(payload: bytes) -> tuple[int, int, int] | None:
+    """Return height, width, and component count from a JPEG SOF marker."""
+    if len(payload) < 4 or payload[0:2] != b"\xff\xd8":
+        return None
+    index = 2
+    while index + 3 < len(payload):
+        if payload[index] != 0xFF:
+            return None
+        index += 1
+        while index < len(payload) and payload[index] == 0xFF:
+            index += 1
+        if index >= len(payload):
+            return None
+        marker = payload[index]
+        index += 1
+        if marker in (0x01, 0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+            continue
+        if index + 1 >= len(payload):
+            return None
+        segment_length = int.from_bytes(payload[index : index + 2], "big")
+        if segment_length < 2 or index + segment_length > len(payload):
+            return None
+        if marker == 0xDA:
+            return None
+        if marker in _JPEG_SOF:
+            if segment_length < 8:
+                return None
+            height = int.from_bytes(payload[index + 3 : index + 5], "big")
+            width = int.from_bytes(payload[index + 5 : index + 7], "big")
+            components = payload[index + 7]
+            return height, width, components
+        index += segment_length
+    return None
+
+
+def _png_dimensions(payload: bytes) -> tuple[int, int, int] | None:
+    """Return height, width, and channel count from a PNG IHDR chunk."""
+    if len(payload) < 26 or not payload.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    if payload[12:16] != b"IHDR":
+        return None
+    width = int.from_bytes(payload[16:20], "big")
+    height = int.from_bytes(payload[20:24], "big")
+    channels = _PNG_CHANNELS.get(payload[25])
+    if channels is None:
+        return None
+    return height, width, channels
+
+
+def _guard_encoded_container(metadata: FrameMetadata, payload: bytes) -> None:
+    """Reject container dimensions before OpenCV allocates the decoded image."""
+    sniffed: tuple[int, int, int] | None
+    if metadata.codec == Codec.JPEG:
+        sniffed = _jpeg_dimensions(payload)
+    elif metadata.codec == Codec.PNG:
+        sniffed = _png_dimensions(payload)
+    else:
+        sniffed = None
+    if sniffed is None:
+        return
+    height, width, channels = sniffed
+    if min(height, width, channels) <= 0 or max(height, width, channels) > MAX_DIMENSION:
+        raise ProtocolError("negative, overflowing, or excessive shape dimension")
+    if not metadata.shape:
+        return
+    if len(metadata.shape) != 3 or (height, width, channels) != metadata.shape:
+        raise ProtocolError(
+            "encoded container shape "
+            f"{(height, width, channels)} differs from header {metadata.shape}"
+        )
+
+
 def decode_encoded_image(
     metadata: FrameMetadata,
     payload: bytes | bytearray | memoryview,
@@ -366,18 +473,27 @@ def decode_encoded_image(
     """Decode validated JPEG/PNG bytes and verify any declared source shape."""
     if metadata.codec == Codec.RAW:
         raise ProtocolError("RAW frames do not require OpenCV decoding")
-    buffer = np.frombuffer(bytes(payload), dtype=np.uint8)
+    payload_bytes = bytes(payload)
+    _guard_encoded_container(metadata, payload_bytes)
+    cv2 = load_cv2()
+    buffer = np.frombuffer(payload_bytes, dtype=np.uint8)
     try:
-        image = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
-    except cv2.error as exc:
+        # UNCHANGED keeps a PNG alpha channel; COLOR would silently drop it and
+        # then fail the declared-shape check after the pixels were already decoded.
+        image = cv2.imdecode(buffer, cv2.IMREAD_UNCHANGED)
+    except Exception as exc:
+        if type(exc).__module__.split(".", 1)[0] != "cv2":
+            raise
         raise ProtocolError(f"invalid {metadata.codec.name} payload") from exc
     if image is None:
         raise ProtocolError(f"invalid {metadata.codec.name} payload")
+    if max(image.shape) > MAX_DIMENSION:
+        raise ProtocolError("negative, overflowing, or excessive shape dimension")
     if metadata.shape and tuple(image.shape) != metadata.shape:
         raise ProtocolError(
             f"decoded shape {tuple(image.shape)} differs from header {metadata.shape}"
         )
-    return image
+    return cast("ImageArray", image)
 
 
 def update_send_timestamp(header: bytes | bytearray | memoryview, t_send_ns: int) -> bytes:

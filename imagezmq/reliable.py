@@ -16,8 +16,10 @@ import zmq
 from imagezmq._clock import monotonic_ns
 from imagezmq.adaptive import AdaptiveBitrateController
 from imagezmq.protocol import (
+    HEADER_SIZE,
     MAGIC,
     MAX_FRAME_BYTES,
+    VERSION,
     Codec,
     EncodedFrame,
     FrameMetadata,
@@ -92,6 +94,7 @@ def _configure_socket(
     rcvhwm: int,
     sndtimeo: int,
     rcvtimeo: int,
+    max_message_bytes: int,
 ) -> None:
     socket.setsockopt(zmq.LINGER, 0)
     socket.setsockopt(zmq.SNDHWM, sndhwm)
@@ -99,6 +102,32 @@ def _configure_socket(
     socket.setsockopt(zmq.SNDTIMEO, sndtimeo)
     socket.setsockopt(zmq.RCVTIMEO, rcvtimeo)
     socket.setsockopt(zmq.IMMEDIATE, 0)
+    socket.setsockopt(zmq.MAXMSGSIZE, max_message_bytes)
+
+
+def _is_frame_header(part: bytes) -> bool:
+    return len(part) == HEADER_SIZE and part.startswith(MAGIC) and part[4] == VERSION
+
+
+def _message_kind(parts: list[bytes]) -> str:
+    """Classify a routed multipart message as control, data, or invalid.
+
+    A text label equal to the control magic must stay a data frame. A camera
+    identity that merely starts with the IZQ2 prefix must stay a control frame.
+    """
+    has_control = len(parts) >= 2 and parts[-2] == CONTROL_MAGIC
+    has_header = len(parts) >= 3 and _is_frame_header(parts[-3])
+    if has_header and has_control:
+        try:
+            _control_document(parts[-1])
+        except ProtocolError:
+            return "data"
+        return "control"
+    if has_header:
+        return "data"
+    if has_control:
+        return "control"
+    return "invalid"
 
 
 def _validate_message(msg: str) -> bytes:
@@ -167,6 +196,7 @@ class ReliableImageSender:
             "rcvhwm": rcvhwm,
             "sndtimeo": sndtimeo,
             "rcvtimeo": rcvtimeo,
+            "max_message_bytes": max(max_frame_bytes, MAX_CONTROL_BYTES, HEADER_SIZE),
         }
         self._random = random.Random(seed)
         self._context = zmq.Context()
@@ -185,7 +215,11 @@ class ReliableImageSender:
         self.reconnect_count = 0
         self.pong_count = 0
         self.last_rtt_ns: int | None = None
-        self._open_socket()
+        try:
+            self._open_socket()
+        except BaseException:
+            self._release_context()
+            raise
 
     @property
     def credits(self) -> int:
@@ -195,20 +229,32 @@ class ReliableImageSender:
     def zmq_socket(self) -> zmq.Socket[bytes] | None:
         return self._socket
 
+    def _release_context(self) -> None:
+        self._closed = True
+        socket = self._socket
+        self._socket = None
+        if socket is not None and not socket.closed:
+            socket.close(0)
+        if not self._context.closed:
+            self._context.term()
+
     def _open_socket(self) -> None:
         if self._closed:
             return
         socket = self._context.socket(zmq.DEALER)
-        socket.setsockopt(zmq.IDENTITY, self.camera_id.encode("utf-8"))
-        _configure_socket(socket, **self._socket_options)
-        if self._curve_secretkey is not None:
-            if self._curve_publickey is None or self._curve_serverkey is None:
-                socket.close()
-                raise ValueError("Curve client requires public, secret, and server keys")
-            socket.curve_publickey = self._curve_publickey
-            socket.curve_secretkey = self._curve_secretkey
-            socket.curve_serverkey = self._curve_serverkey
-        socket.connect(self.connect_to)
+        try:
+            socket.setsockopt(zmq.IDENTITY, self.camera_id.encode("utf-8"))
+            _configure_socket(socket, **self._socket_options)
+            if self._curve_secretkey is not None:
+                if self._curve_publickey is None or self._curve_serverkey is None:
+                    raise ValueError("Curve client requires public, secret, and server keys")
+                socket.curve_publickey = self._curve_publickey
+                socket.curve_secretkey = self._curve_secretkey
+                socket.curve_serverkey = self._curve_serverkey
+            socket.connect(self.connect_to)
+        except BaseException:
+            socket.close(0)
+            raise
         self._socket = socket
         now = monotonic_ns()
         self._last_liveness_ns = now
@@ -240,10 +286,21 @@ class ReliableImageSender:
         self._next_reconnect_ns = monotonic_ns() + delay_ms * 1_000_000
         self._backoff_ms = min(self.reconnect_max_ms, max(1, self._backoff_ms * 2))
 
+    def _reset_inflight(self) -> None:
+        self._pending.clear()
+        self._acks.clear()
+        self._acked.clear()
+        self._credits = self.max_inflight
+
     def _handle_control(self, document: dict[str, object]) -> None:
         kind = document["type"]
         if kind == "PONG":
-            self._hub_session = _session(document)
+            session = _session(document)
+            if self._hub_session is not None and session != self._hub_session:
+                # The hub restarted on the same ZMQ connection. Heartbeats would
+                # otherwise keep liveness fresh while old credits never return.
+                self._reset_inflight()
+            self._hub_session = session
             echo_ns = _integer(document, "echo_ns")
             now = monotonic_ns()
             if echo_ns and echo_ns <= now:
@@ -254,7 +311,7 @@ class ReliableImageSender:
             if self._hub_session is not None and session != self._hub_session:
                 return
             seq_id = _integer(document, "seq")
-            if seq_id in self._acked:
+            if seq_id in self._acked or seq_id not in self._pending:
                 return
             reply_b64 = document.get("reply_b64", "")
             if not isinstance(reply_b64, str):
@@ -275,11 +332,14 @@ class ReliableImageSender:
                     del self._acks[oldest]
                     self._acked.discard(oldest)
         elif kind == "CREDIT":
-            _session(document)
+            session = _session(document)
+            if self._hub_session is None or session != self._hub_session:
+                return
             grant = _integer(document, "grant", minimum=1)
             if grant > self.max_inflight:
                 raise ProtocolError("credit grant exceeds configured window")
-            self._credits = min(self.max_inflight, self._credits + grant)
+            available = max(0, self.max_inflight - len(self._pending))
+            self._credits = min(self._credits + grant, available)
         else:
             raise ProtocolError(f"unexpected sender control type: {kind}")
         self._last_liveness_ns = monotonic_ns()
@@ -461,12 +521,8 @@ class ReliableImageSender:
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
-        if self._socket is not None:
-            self._socket.close(0)
-            self._socket = None
         self._pending.clear()
-        self._context.term()
+        self._release_context()
 
     def __enter__(self) -> "ReliableImageSender":
         return self
@@ -504,21 +560,28 @@ class ReliableImageHub:
         self._session_id = uuid.uuid4().hex
         self._context = zmq.Context()
         self._socket = self._context.socket(zmq.ROUTER)
-        _configure_socket(
-            self._socket,
-            sndhwm=sndhwm,
-            rcvhwm=rcvhwm,
-            sndtimeo=sndtimeo,
-            rcvtimeo=rcvtimeo,
-        )
-        if curve_secretkey is not None:
-            self._socket.curve_server = True
-            self._socket.curve_secretkey = curve_secretkey
-        if bind:
-            self._socket.bind(open_port)
-        else:
-            self._socket.connect(open_port)
         self._closed = False
+        try:
+            _configure_socket(
+                self._socket,
+                sndhwm=sndhwm,
+                rcvhwm=rcvhwm,
+                sndtimeo=sndtimeo,
+                rcvtimeo=rcvtimeo,
+                max_message_bytes=max(max_frame_bytes, MAX_CONTROL_BYTES, HEADER_SIZE),
+            )
+            if curve_secretkey is not None:
+                self._socket.curve_server = True
+                self._socket.curve_secretkey = curve_secretkey
+            if bind:
+                self._socket.bind(open_port)
+            else:
+                self._socket.connect(open_port)
+        except BaseException:
+            self._closed = True
+            self._socket.close(0)
+            self._context.term()
+            raise
         self._last_envelope: list[bytes] | None = None
         self._last_seq: int | None = None
         self.last_metadata: FrameMetadata | None = None
@@ -618,14 +681,14 @@ class ReliableImageHub:
                 continue
             receive_ns = monotonic_ns()
             try:
-                is_data = len(parts) >= 3 and parts[-3].startswith(MAGIC)
-                if not is_data and len(parts) >= 2 and parts[-2] == CONTROL_MAGIC:
+                kind = _message_kind(parts)
+                if kind == "control":
                     envelope = parts[:-2]
                     if not 1 <= len(envelope) <= MAX_ENVELOPE_PARTS:
                         raise ProtocolError("invalid control routing envelope")
                     self._handle_control(envelope, parts[-1])
                     continue
-                if not is_data:
+                if kind != "data":
                     raise ProtocolError("multipart message has no IZQ2 data marker")
                 msg, metadata, value = self._parse_data(parts)
                 if want_jpg:
@@ -670,6 +733,10 @@ class ReliableImageHub:
             seq=seq_id,
             reply_b64=base64.b64encode(bytes(reply_message)).decode("ascii"),
         )
+        if len(body) > MAX_CONTROL_BYTES:
+            # Leave the envelope in place so the caller can retry a smaller reply.
+            # An oversized ACK is dropped by the sender and would stick a credit.
+            return False
         try:
             self._socket.send_multipart(envelope + [CONTROL_MAGIC, body], zmq.NOBLOCK)
         except zmq.Again:

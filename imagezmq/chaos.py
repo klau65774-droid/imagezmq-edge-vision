@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 
 import zmq
 
+from imagezmq._array_guard import MAX_LEGACY_BYTES
 from imagezmq._clock import monotonic_ns
 
 
@@ -153,6 +154,7 @@ class ChaosProxy:
         socket.setsockopt(zmq.SNDTIMEO, 50)
         socket.setsockopt(zmq.RCVTIMEO, 50)
         socket.setsockopt(zmq.IMMEDIATE, 0)
+        socket.setsockopt(zmq.MAXMSGSIZE, MAX_LEGACY_BYTES)
         return socket
 
     def start(self) -> "ChaosProxy":
@@ -218,9 +220,9 @@ class ChaosProxy:
                     due_in_ms = math.ceil((queue[0][0] - monotonic_ns()) / 1e6)
                     timeout_ms = min(timeout_ms, max(0, due_in_ms))
                 events = dict(poller.poll(timeout_ms))
-                if events.get(frontend) == zmq.POLLIN:
+                if events.get(frontend, 0) & zmq.POLLIN:
                     offer(frontend.recv_multipart(), "f2b")
-                if events.get(backend) == zmq.POLLIN:
+                if events.get(backend, 0) & zmq.POLLIN:
                     offer(backend.recv_multipart(), "b2f")
                 now = monotonic_ns()
                 while queue and queue[0][0] <= now:

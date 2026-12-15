@@ -1,15 +1,21 @@
 """Hardware-abstracted OpenCV, video-file, image-dir, and Pi camera sources."""
 
+from __future__ import annotations
+
+import contextlib
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import TypeVar, cast
+from typing import TYPE_CHECKING, TypeVar, cast
 
-import cv2
 import numpy as np
 
 from imagezmq._clock import monotonic_ns
+from imagezmq._opencv import load_cv2
 from imagezmq.protocol import ImageArray
+
+if TYPE_CHECKING:
+    import cv2
 
 SourceT = TypeVar("SourceT", bound="FrameSource")
 
@@ -18,7 +24,7 @@ class FrameSource(ABC):
     """A context-managed source returning BGR-compatible NumPy frames."""
 
     @abstractmethod
-    def open(self) -> "FrameSource":
+    def open(self) -> FrameSource:
         raise NotImplementedError
 
     @abstractmethod
@@ -55,9 +61,10 @@ class VideoFileFrameSource(FrameSource):
         self._capture: cv2.VideoCapture | None = None
         self._next_frame_ns = 0
 
-    def open(self) -> "VideoFileFrameSource":
+    def open(self) -> VideoFileFrameSource:
         if self._capture is not None:
             return self
+        cv2 = load_cv2()
         capture = cv2.VideoCapture(str(self.path))
         if not capture.isOpened():
             capture.release()
@@ -82,7 +89,7 @@ class VideoFileFrameSource(FrameSource):
         if ok:
             return cast("ImageArray", frame)
         if self.loop:
-            capture.set(cv2.CAP_PROP_POS_FRAMES, self.start_frame)
+            capture.set(load_cv2().CAP_PROP_POS_FRAMES, self.start_frame)
             ok, frame = capture.read()
             if ok:
                 return cast("ImageArray", frame)
@@ -105,7 +112,7 @@ class ImageDirFrameSource(FrameSource):
         self._opened = False
         self.last_path: Path | None = None
 
-    def open(self) -> "ImageDirFrameSource":
+    def open(self) -> ImageDirFrameSource:
         if self._opened:
             return self
         if not self.path.is_dir():
@@ -131,10 +138,15 @@ class ImageDirFrameSource(FrameSource):
             self._index = 0
         path = self._paths[self._index]
         self._index += 1
+        cv2 = load_cv2()
         try:
             buffer = np.fromfile(path, dtype=np.uint8)
             image = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
-        except (OSError, cv2.error) as exc:
+        except OSError as exc:
+            raise RuntimeError(f"cannot decode image {path}") from exc
+        except Exception as exc:
+            if type(exc).__module__.split(".", 1)[0] != "cv2":
+                raise
             raise RuntimeError(f"cannot decode image {path}") from exc
         if image is None:
             raise RuntimeError(f"cannot decode image {path}")
@@ -162,9 +174,10 @@ class OpenCVCameraSource(FrameSource):
         self.fps = fps
         self._capture: cv2.VideoCapture | None = None
 
-    def open(self) -> "OpenCVCameraSource":
+    def open(self) -> OpenCVCameraSource:
         if self._capture is not None:
             return self
+        cv2 = load_cv2()
         capture = cv2.VideoCapture(self.device)
         if not capture.isOpened():
             capture.release()
@@ -207,7 +220,7 @@ class PiCamera2Source(FrameSource):
         self._camera: object | None = None
         self._started = False
 
-    def open(self) -> "PiCamera2Source":
+    def open(self) -> PiCamera2Source:
         if self._camera is not None:
             return self
         try:
@@ -215,11 +228,16 @@ class PiCamera2Source(FrameSource):
         except ImportError as exc:
             raise RuntimeError("Picamera2 is only available on supported Raspberry Pi OS") from exc
         camera = Picamera2()
-        configuration = camera.create_video_configuration(
-            main={"format": self.pixel_format, "size": (self.width, self.height)}
-        )
-        camera.configure(configuration)
-        camera.start()
+        try:
+            configuration = camera.create_video_configuration(
+                main={"format": self.pixel_format, "size": (self.width, self.height)}
+            )
+            camera.configure(configuration)
+            camera.start()
+        except Exception:
+            with contextlib.suppress(Exception):
+                camera.close()
+            raise
         self._camera = camera
         self._started = True
         return self
@@ -230,6 +248,7 @@ class PiCamera2Source(FrameSource):
         camera = self._camera
         assert camera is not None
         frame = np.asarray(camera.capture_array())  # type: ignore[attr-defined]
+        cv2 = load_cv2()
         if self.pixel_format.upper() == "RGB888":
             frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
         elif self.pixel_format.upper() in {"BGRA8888", "RGBA8888"} and frame.ndim == 3:

@@ -10,6 +10,7 @@ import pytest
 import zmq
 
 from imagezmq import ImageHub, ImageSender, baseline
+from imagezmq._array_guard import MAX_LEGACY_BYTES, reconstruct_array
 from imagezmq.baseline import BaselineImageHub, BaselineImageSender
 
 
@@ -131,3 +132,64 @@ def test_legacy_context_managers_close(ephemeral_endpoint: str) -> None:
 def test_baseline_aliases_remain_upstream() -> None:
     assert BaselineImageSender is baseline.ImageSender
     assert BaselineImageHub is baseline.ImageHub
+
+
+def test_legacy_metadata_rejects_non_numeric_and_mismatched_shapes() -> None:
+    payload = b"\x00" * 16
+    message, image = reconstruct_array(
+        {"msg": "ok", "dtype": "uint8", "shape": [4, 4]},
+        payload,
+    )
+    assert message == "ok"
+    assert image.shape == (4, 4)
+    with pytest.raises(ValueError, match="dtype"):
+        reconstruct_array({"msg": "bad", "dtype": "datetime64[D]", "shape": [2]}, payload)
+    with pytest.raises(ValueError, match="dtype"):
+        reconstruct_array({"msg": "bad", "dtype": "object", "shape": [1]}, b"\x00" * 8)
+    with pytest.raises(ValueError, match="shape"):
+        reconstruct_array({"msg": "bad", "dtype": "uint8", "shape": [16_385]}, payload)
+    with pytest.raises(ValueError, match="size mismatch"):
+        reconstruct_array(
+            {"msg": "bad", "dtype": "uint8", "shape": [16_384, 16_384, 3]},
+            payload,
+        )
+
+
+@pytest.mark.timeout(6)
+def test_legacy_hub_rejects_hostile_dtype(ephemeral_endpoint: str) -> None:
+    errors: list[BaseException] = []
+
+    def attack() -> None:
+        context = zmq.Context()
+        socket = context.socket(zmq.REQ)
+        socket.setsockopt(zmq.LINGER, 0)
+        socket.setsockopt(zmq.SNDTIMEO, 2_000)
+        socket.setsockopt(zmq.RCVTIMEO, 200)
+        try:
+            socket.connect(ephemeral_endpoint)
+            socket.send_json(
+                {"msg": "hostile", "dtype": "datetime64[D]", "shape": [2]},
+                flags=zmq.SNDMORE,
+            )
+            socket.send(b"\x00" * 16)
+            try:
+                socket.recv()
+            except zmq.Again:
+                return
+            errors.append(RuntimeError("hostile sender received an unexpected reply"))
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            socket.close(0)
+            context.term()
+
+    thread = threading.Thread(target=attack, daemon=True)
+    thread.start()
+    with ImageHub(ephemeral_endpoint) as hub:
+        assert hub.zmq_socket.getsockopt(zmq.MAXMSGSIZE) == MAX_LEGACY_BYTES
+        hub.zmq_socket.setsockopt(zmq.RCVTIMEO, 2_000)
+        with pytest.raises(ValueError, match="dtype"):
+            hub.recv_image()
+    thread.join(2)
+    assert not thread.is_alive()
+    assert errors == []
