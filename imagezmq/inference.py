@@ -1,19 +1,26 @@
 """Asynchronous, bounded ONNX Runtime inference with explicit cache reuse."""
 
+from __future__ import annotations
+
 import queue
 import threading
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
-import cv2
 import numpy as np
 import numpy.typing as npt
-import onnxruntime as ort  # type: ignore[import-untyped]
 
 from imagezmq._clock import monotonic_ns
+from imagezmq._opencv import load_cv2
 from imagezmq.buffer import BufferClosed, LatestFrameRingBuffer, PutResult
 from imagezmq.telemetry import FrameTimestamps
+
+if TYPE_CHECKING:
+    import onnxruntime as ort  # type: ignore[import-untyped]
+
+_RESULT_QUEUE_LIMIT = 1024
 
 
 @dataclass(frozen=True)
@@ -58,7 +65,9 @@ class ONNXInferenceWorker:
         self.frame_diff_threshold = frame_diff_threshold
         self.warmup_frames = warmup_frames
         self._buffer = LatestFrameRingBuffer[_InferenceRequest](capacity, policy)
-        self._results: queue.Queue[InferenceResult] = queue.Queue()
+        self._results: queue.Queue[InferenceResult] = queue.Queue(maxsize=_RESULT_QUEUE_LIMIT)
+        self._result_lock = threading.Lock()
+        self._dropped_results = 0
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
         self._error: BaseException | None = None
@@ -73,6 +82,11 @@ class ONNXInferenceWorker:
     def dropped(self) -> int:
         return self._buffer.dropped
 
+    @property
+    def dropped_results(self) -> int:
+        with self._result_lock:
+            return self._dropped_results
+
     @staticmethod
     def _validate_image(image: npt.NDArray[np.generic]) -> None:
         if image.ndim != 3 or image.shape[2] != 3:
@@ -85,6 +99,7 @@ class ONNXInferenceWorker:
         image: npt.NDArray[np.generic],
     ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
         ONNXInferenceWorker._validate_image(image)
+        cv2 = load_cv2()
         resized = cv2.resize(
             cast("npt.NDArray[np.uint8]", image),
             (224, 224),
@@ -123,6 +138,12 @@ class ONNXInferenceWorker:
 
     def _run(self, warmup_frame: npt.NDArray[np.generic] | None) -> None:
         try:
+            try:
+                import onnxruntime as ort
+            except ImportError as exc:
+                raise RuntimeError(
+                    "onnxruntime is required for ONNX inference; install imagezmq[inference]"
+                ) from exc
             options = ort.SessionOptions()
             options.intra_op_num_threads = self.intra_op_num_threads
             options.inter_op_num_threads = 1
@@ -194,7 +215,7 @@ class ONNXInferenceWorker:
                     last_source_seq = source_seq
                 processed += 1
                 last_small = small
-                self._results.put(
+                self._publish_result(
                     InferenceResult(
                         output=cast("npt.NDArray[np.float32]", output),
                         class_index=class_index,
@@ -211,6 +232,18 @@ class ONNXInferenceWorker:
         finally:
             self._session = None
 
+    def _publish_result(self, result: InferenceResult) -> None:
+        """Keep the result queue bounded without blocking the worker thread."""
+        with self._result_lock:
+            if self._results.full():
+                try:
+                    self._results.get_nowait()
+                except queue.Empty:
+                    pass
+                else:
+                    self._dropped_results += 1
+            self._results.put_nowait(result)
+
     def submit(
         self,
         image: npt.NDArray[np.generic],
@@ -219,6 +252,8 @@ class ONNXInferenceWorker:
         timestamps: FrameTimestamps,
     ) -> PutResult[_InferenceRequest]:
         if not self.is_running:
+            if self._error is not None:
+                raise RuntimeError("ONNX worker failed") from self._error
             raise RuntimeError("ONNX worker is not running")
         self._validate_image(image)
         contiguous = np.ascontiguousarray(image)
@@ -230,7 +265,22 @@ class ONNXInferenceWorker:
         return self._buffer.put(request)
 
     def get_result(self, timeout: float | None = None) -> InferenceResult:
-        return self._results.get(timeout=timeout)
+        """Return the next result, or raise if the worker has died with an empty queue."""
+        if timeout is not None and timeout < 0:
+            raise ValueError("timeout must be nonnegative")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining < 0:
+                remaining = 0.0
+            slice_timeout = 0.05 if remaining is None else min(0.05, remaining)
+            try:
+                return self._results.get(timeout=slice_timeout)
+            except queue.Empty:
+                if self._error is not None and not self.is_running and self._results.empty():
+                    raise RuntimeError("ONNX worker failed") from self._error
+                if remaining is not None and remaining <= slice_timeout:
+                    raise
 
     def close(self) -> None:
         self._buffer.close()
@@ -241,7 +291,7 @@ class ONNXInferenceWorker:
                 raise RuntimeError("ONNX worker did not stop")
         self._thread = None if thread is None or not thread.is_alive() else thread
 
-    def __enter__(self) -> "ONNXInferenceWorker":
+    def __enter__(self) -> ONNXInferenceWorker:
         if not self.is_running:
             self.start()
         return self

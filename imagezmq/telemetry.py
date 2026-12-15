@@ -6,11 +6,11 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TypeAlias
 
-import cv2
 import numpy as np
 import numpy.typing as npt
 
 from imagezmq._clock import monotonic_ns
+from imagezmq._opencv import load_cv2
 
 ImageArray: TypeAlias = npt.NDArray[np.generic]
 
@@ -196,6 +196,7 @@ def _ssim_channel(
 ) -> float:
     c1 = (0.01 * data_range) ** 2
     c2 = (0.03 * data_range) ** 2
+    cv2 = load_cv2()
     mu_reference = cv2.GaussianBlur(reference, (11, 11), 1.5)
     mu_test = cv2.GaussianBlur(test, (11, 11), 1.5)
     mu_reference_sq = mu_reference * mu_reference

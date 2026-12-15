@@ -12,6 +12,8 @@ License: MIT, see LICENSE for more details.
 import zmq
 import numpy as np
 
+from imagezmq._array_guard import limit_legacy_socket, reconstruct_array
+
 class ImageSender():
     """Opens a zmq socket and sends images
 
@@ -59,6 +61,7 @@ class ImageSender():
         socketType = zmq.REQ
         self.zmq_context = SerializingContext()
         self.zmq_socket = self.zmq_context.socket(socketType)
+        limit_legacy_socket(self.zmq_socket)
         self.zmq_socket.connect(address)
 
         # Assign corresponding send methods for REQ/REP mode
@@ -72,6 +75,7 @@ class ImageSender():
         socketType = zmq.PUB
         self.zmq_context = SerializingContext()
         self.zmq_socket = self.zmq_context.socket(socketType)
+        limit_legacy_socket(self.zmq_socket)
         self.zmq_socket.bind(address)
 
         # Assign corresponding send methods for PUB/SUB mode
@@ -248,16 +252,18 @@ class ImageHub():
         socketType = zmq.REP
         self.zmq_context = SerializingContext()
         self.zmq_socket = self.zmq_context.socket(socketType)
+        limit_legacy_socket(self.zmq_socket)
         self.zmq_socket.bind(address)
 
     def init_pubsub(self, address):
-       """ Initialize Hub in PUB/SUB mode
-       """
-       socketType = zmq.SUB
-       self.zmq_context = SerializingContext()
-       self.zmq_socket = self.zmq_context.socket(socketType)
-       self.zmq_socket.setsockopt(zmq.SUBSCRIBE, b'')
-       self.zmq_socket.connect(address)
+        """ Initialize Hub in PUB/SUB mode
+        """
+        socketType = zmq.SUB
+        self.zmq_context = SerializingContext()
+        self.zmq_socket = self.zmq_context.socket(socketType)
+        limit_legacy_socket(self.zmq_socket)
+        self.zmq_socket.setsockopt(zmq.SUBSCRIBE, b'')
+        self.zmq_socket.connect(address)
 
     def connect(self, open_port):
         """In PUB/SUB mode, the hub can connect to multiple senders at the same
@@ -407,8 +413,7 @@ class SerializingSocket(zmq.Socket):
 
         md = self.recv_json(flags=flags)
         msg = self.recv(flags=flags, copy=copy, track=track)
-        A = np.frombuffer(msg, dtype=md['dtype'])
-        return (md['msg'], A.reshape(md['shape']))
+        return reconstruct_array(md, msg)
 
     def recv_jpg(self, flags=0, copy=True, track=False):
         """Receives a jpg buffer and a text msg.
@@ -435,7 +440,7 @@ class SerializingContext(zmq.Context):
     _socket_class = SerializingSocket
 
 
-# Unmodified upstream baseline aliases
+# Upstream baseline aliases. recv_array validates dtype/shape; see _array_guard.
 BaselineImageSender = ImageSender
 BaselineImageHub = ImageHub
 BaselineSerializingSocket = SerializingSocket

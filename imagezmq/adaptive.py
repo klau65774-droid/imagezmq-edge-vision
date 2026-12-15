@@ -6,9 +6,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
-import cv2
 import numpy as np
 import numpy.typing as npt
+
+from imagezmq._opencv import load_cv2
 
 
 @dataclass(frozen=True)
@@ -150,10 +151,16 @@ class AdaptiveBitrateController:
         decision: AdaptationDecision,
     ) -> tuple[npt.NDArray[np.uint8], bytes]:
         """Return the actual scaled reference and its encoded JPEG bytes."""
-        if image.dtype != np.uint8 or image.ndim != 3 or image.size == 0:
-            raise ValueError("ABR JPEG input must be a nonempty 3-D uint8 image")
+        if (
+            image.dtype != np.uint8
+            or image.ndim != 3
+            or image.shape[2] != 3
+            or image.size == 0
+        ):
+            raise ValueError("ABR JPEG input must be a nonempty 3-channel uint8 image")
         height = max(1, round(image.shape[0] * decision.scale))
         width = max(1, round(image.shape[1] * decision.scale))
+        cv2 = load_cv2()
         resized = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
         ok, buffer = cv2.imencode(
             ".jpg", resized, [cv2.IMWRITE_JPEG_QUALITY, decision.quality]

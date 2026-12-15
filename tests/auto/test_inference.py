@@ -128,3 +128,34 @@ def test_inference_close_and_cache_edge_cases(tmp_path: Path) -> None:
     worker.close()
     assert time.monotonic() - started < 5
     assert not worker.is_running
+
+
+def test_worker_failure_is_reported_to_the_caller(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import onnxruntime as ort
+
+    class BoomSession:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        def get_inputs(self) -> list[object]:
+            return [type("Input", (), {"name": "input"})()]
+
+        def run(self, *args: object, **kwargs: object) -> list[object]:
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(ort, "InferenceSession", BoomSession)
+    worker = ONNXInferenceWorker(tmp_path / "unused.onnx", warmup_frames=0)
+    worker.start()
+    try:
+        worker.submit(
+            np.zeros((4, 4, 3), dtype=np.uint8),
+            seq_id=1,
+            timestamps=FrameTimestamps(t_capture_ns=1),
+        )
+        with pytest.raises(RuntimeError, match="failed"):
+            worker.get_result(timeout=2)
+    finally:
+        worker.close()

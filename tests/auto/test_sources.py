@@ -82,7 +82,9 @@ def test_unavailable_camera_and_video_are_explicit(
         def release(self) -> None:
             return None
 
-    monkeypatch.setattr("imagezmq.sources.cv2.VideoCapture", lambda _: FailedCapture())
+    import cv2
+
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _: FailedCapture())
     with pytest.raises(RuntimeError, match="cannot open"):
         OpenCVCameraSource(3).open()
     with pytest.raises(RuntimeError, match="cannot open"):
@@ -129,3 +131,27 @@ def test_picamera2_import_is_lazy_and_capture_is_bgr(
     image = source.read()
     assert np.array_equal(image, expected)
     source.close()
+
+
+def test_picamera2_start_failure_closes_the_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    closed: list[bool] = []
+
+    class FakePicamera2:
+        def create_video_configuration(self, *, main: dict) -> dict:
+            return {"main": main}
+
+        def configure(self, config: dict) -> None:
+            return None
+
+        def start(self) -> None:
+            raise RuntimeError("sensor failed")
+
+        def close(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setitem(sys.modules, "picamera2", SimpleNamespace(Picamera2=FakePicamera2))
+    source = PiCamera2Source()
+    with pytest.raises(RuntimeError, match="sensor failed"):
+        source.open()
+    assert closed == [True]
+    assert source._camera is None

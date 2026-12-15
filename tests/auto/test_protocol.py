@@ -133,3 +133,40 @@ def test_adversarial_vector_rejected(case_name: str, header: bytes, payload: byt
 def test_exactly_25_unique_adversarial_vectors() -> None:
     assert len(_VECTORS) == 25
     assert len({case[0] for case in _VECTORS}) == 25
+
+
+def test_negative_timestamp_and_oversized_dimension_are_protocol_errors() -> None:
+    image = _image()
+    with pytest.raises(ProtocolError, match="t_capture_ns"):
+        encode_frame(image, seq_id=1, t_capture_ns=-1)
+    with pytest.raises(ProtocolError, match="16384"):
+        encode_frame(np.zeros((20_000, 2, 3), dtype=np.uint8), seq_id=1)
+
+
+def test_png_alpha_roundtrip_and_jpeg_channel_guard() -> None:
+    color = np.arange(8 * 8 * 4, dtype=np.uint8).reshape(8, 8, 4)
+    encoded = encode_frame(color, Codec.PNG, seq_id=2)
+    metadata, payload = decode_frame(encoded.header, encoded.payload)
+    decoded = decode_encoded_image(metadata, payload)
+    assert decoded.shape == (8, 8, 4)
+    assert np.array_equal(decoded, color)
+    with pytest.raises(ProtocolError, match="3 channels"):
+        encode_frame(color, Codec.JPEG, seq_id=3)
+    with pytest.raises(ProtocolError, match="jpeg_quality"):
+        encode_frame(_image(), Codec.JPEG, seq_id=4, jpeg_quality=101)
+
+
+def test_jpeg_dimension_is_rejected_before_opencv_allocates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_decode() -> None:
+        raise AssertionError("OpenCV decode should not run")
+
+    monkeypatch.setattr("imagezmq.protocol.load_cv2", fail_decode)
+    height = width = 20_000
+    body = bytes([8]) + height.to_bytes(2, "big") + width.to_bytes(2, "big")
+    body += bytes([3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0])
+    bomb = b"\xff\xd8\xff\xc0" + len(body).to_bytes(2, "big") + body + b"\xff\xd9"
+    encoded = encode_jpg(bomb, seq_id=5)
+    with pytest.raises(ProtocolError, match="dimension"):
+        decode_frame(encoded.header, encoded.payload)

@@ -48,7 +48,7 @@ from imagezmq import ImageHub, ImageSender
 # hub.recv_image()、hub.recv_jpg()、hub.send_reply(b"OK")
 ```
 
-本实现没有修改 `imagezmq/imagezmq.py` 和 `imagezmq/baseline.py`。
+`ImageSender` / `ImageHub` 保持上游调用方式。它们的 NumPy 重建现在会拒绝非数值 dtype 和过大的 shape，并且每个旧套接字把单个入站 ZMQ 帧限制在 256 MiB。
 
 ## 可靠模式快速开始
 
@@ -102,7 +102,7 @@ source .venv/bin/activate
 python -m pip install -e '.[vision,inference]'
 ```
 
-使用懒加载 Pi 帧源；在非 Pi 主机导入 `imagezmq` 不会导入 Picamera2：
+使用懒加载 Pi 帧源。导入 `imagezmq` 不会加载 Picamera2、OpenCV 或 ONNX Runtime；它们在实际调用视觉或推理 API 时才导入：
 
 ```python
 from imagezmq import PiCamera2Source, ReliableImageSender

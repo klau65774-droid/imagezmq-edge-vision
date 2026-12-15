@@ -84,6 +84,8 @@ def test_encode_jpeg_uses_actual_decision() -> None:
     assert resized.shape == (10, 15, 3)
     decoded = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
     assert decoded.shape == resized.shape
+    with pytest.raises(ValueError, match="3-channel"):
+        controller.encode_jpeg(np.zeros((4, 4, 4), dtype=np.uint8), decision)
 
 
 @pytest.mark.parametrize(

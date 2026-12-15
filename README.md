@@ -52,7 +52,7 @@ from imagezmq import ImageHub, ImageSender
 # hub.recv_image(), hub.recv_jpg(), hub.send_reply(b"OK")
 ```
 
-`imagezmq/imagezmq.py` and `imagezmq/baseline.py` were not modified by this implementation.
+`ImageSender` / `ImageHub` keep the upstream call pattern. Their NumPy reconstruction now rejects non-numeric dtypes and oversized shapes, and each legacy socket caps an inbound ZMQ frame at 256 MiB.
 
 ## Reliable quick start
 
@@ -107,7 +107,7 @@ source .venv/bin/activate
 python -m pip install -e '.[vision,inference]'
 ```
 
-Use the lazy Pi source; importing `imagezmq` on non-Pi hosts does not import Picamera2:
+Use the lazy Pi source. Importing `imagezmq` does not import Picamera2, OpenCV, or ONNX Runtime; those load when a vision or inference API is used:
 
 ```python
 from imagezmq import PiCamera2Source, ReliableImageSender
